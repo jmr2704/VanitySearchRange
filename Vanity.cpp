@@ -28,6 +28,8 @@
 #include <math.h>
 #include <algorithm>
 #include <thread>
+#include <cstdio>
+#include <ctime>
 
 #define GRP_SIZE 1024
 
@@ -47,6 +49,7 @@ VanitySearch::VanitySearch(Secp256K1* secp, vector<std::string>& inputAddresses,
 	this->maxFound = maxFound;	
 	this->searchType = -1;
 	this->bc = bc;	
+	this->randomMode = false;
 	
 	addresses.clear();
 
@@ -563,6 +566,12 @@ void VanitySearch::output(string addr, string pAddr, string pAddrHex, std::strin
 
 void VanitySearch::updateFound() {
 
+	// Stop if we've reached the maximum number of found keys
+	if ((uint32_t)nbFoundKey >= maxFound) {
+		endOfSearch = true;
+		return;
+	}
+
 	// Check if all addresses has been found
 	// Needed only if stopWhenFound is asked
 	if (stopWhenFound) 	{
@@ -626,6 +635,25 @@ bool VanitySearch::checkPrivKey(string addr, Int& key, int32_t incr, int endomor
 			fprintf(stdout, "  Addr :%s\n", addr.c_str());
 			fprintf(stdout, "  Check:%s\n", chkAddr.c_str());
 			fprintf(stdout, "  Endo:%d incr:%d comp:%d\n", endomorphism, incr, mode);
+
+			// Save false positive to file
+			FILE* fpLog = fopen("false_positives.txt", "a");
+			if (fpLog) {
+				time_t now = time(NULL);
+				char timeBuf[64];
+				strftime(timeBuf, sizeof(timeBuf), "%Y-%m-%d %H:%M:%S", localtime(&now));
+				string pubHex = secp->GetPublicKeyHex(mode, p);
+				string privWIF = secp->GetPrivAddress(mode, k);
+				fprintf(fpLog, "--- %s ---\n", timeBuf);
+				fprintf(fpLog, "Addr(expected): %s\n", addr.c_str());
+				fprintf(fpLog, "Addr(computed): %s\n", chkAddr.c_str());
+				fprintf(fpLog, "Priv(HEX): %s\n", k.GetBase16().c_str());
+				fprintf(fpLog, "Priv(WIF): %s\n", privWIF.c_str());
+				fprintf(fpLog, "Pub(HEX): %s\n", pubHex.c_str());
+				fprintf(fpLog, "Endo:%d incr:%d comp:%d\n", endomorphism, incr, mode);
+				fprintf(fpLog, "\n");
+				fclose(fpLog);
+			}
 			return false;
 		}
 
@@ -953,41 +981,134 @@ void VanitySearch::FindKeyGPU(TH_PARAM* ph) {
 
 	ph->hasStarted = true;
 
+	// Seed local RNG for random mode
+	if (randomMode) {
+		rseed((uint32_t)time(NULL) ^ (uint32_t)(uintptr_t)ph ^ (uint32_t)(thId * 0x9E3779B9));
+	}
+
+	// Pre-compute range size for random mode
+	Int rangeSize;
+	if (randomMode) {
+		rangeSize.Set(&bc->ksFinish);
+		rangeSize.Sub(&bc->ksStart);
+	}
+
+	// Double buffer for GPU key tracking (random mode)
+	// currentGpuKeys: keys used by the kernel whose results we're about to read
+	// nextGpuKeys: keys to be uploaded for the next kernel
+	Int* currentGpuKeys = new Int[numThreadsGPU];
+	Int* nextGpuKeys = new Int[numThreadsGPU];
+	for (int i = 0; i < numThreadsGPU; i++) {
+		currentGpuKeys[i].Set(&privateKeys[i]);
+		nextGpuKeys[i].Set(&privateKeys[i]);
+	}
+
 	// GPU Thread
-	while (ok && !endOfSearch) {		
+	while (ok && !endOfSearch) {
 
-		// Call kernel		
-		// launch without using events because cudaDeviceScheduleBlockingSync was set
-		ok = g.Launch(found, true);
-		//ok = g.Launch(found, false);
+		if (randomMode) {
+			// RANDOM MODE: generate random offsets (serial, fast) + parallel EC multiplication
+			for (int i = 0; i < numThreadsGPU; i++) {
+				Int randOffset;
+				if (!rangeSize.IsZero()) {
+					randOffset.Rand(&rangeSize);
+				}
+				else {
+					randOffset.SetInt32(0);
+				}
+				privateKeys[i].Set(&bc->ksStart);
+				privateKeys[i].Add(&randOffset);
 
-		for (int i = 0; i < (int)found.size() && !endOfSearch; i++) {
+				// Save for next kernel's tracking
+				nextGpuKeys[i].Set(&privateKeys[i]);
+			}
 
-			ITEM it = found[i];
-			checkAddr(*(address_t*)(it.hash), it.hash, privateKeys[it.thId], it.incr, it.endo, it.mode);
+			// Update display key (first key of current batch, for live display)
+			currentDisplayKey.Set(&privateKeys[0]);
+
+			// Parallel EC multiplication across CPU cores
+			uint32_t nCPUThreads = (uint32_t)std::thread::hardware_concurrency();
+			if (nCPUThreads < 2) nCPUThreads = 2;
+			if (nCPUThreads > 64) nCPUThreads = 64;
+			uint32_t chunkSize = ((uint32_t)numThreadsGPU + nCPUThreads - 1) / nCPUThreads;
+			uint32_t grpSizeHalf = (uint32_t)(g.GetGroupSize() / 2);
+			std::vector<std::thread> ecThreads;
+
+			for (uint32_t t = 0; t < nCPUThreads; t++) {
+				ecThreads.emplace_back([&, t, grpSizeHalf]() {
+					uint32_t start = t * chunkSize;
+					uint32_t end = min(start + chunkSize, (uint32_t)numThreadsGPU);
+					for (uint32_t i = start; i < end; i++) {
+						Int kCenter(&privateKeys[i]);
+						kCenter.Add((uint64_t)grpSizeHalf);
+						publicKeys[i] = secp->ComputePublicKey(&kCenter);
+					}
+				});
+			}
+			for (auto& th : ecThreads) th.join();
+
+			ok = g.UpdateKeys(publicKeys);
+			if (!ok) break;
 		}
 
-		if (ok) {
+		// Read results from previous kernel + launch next kernel
+		ok = g.Launch(found, true);
+
+		// Process found items (even if Launch failed, found may have valid results)
+		for (int i = 0; i < (int)found.size() && !endOfSearch; i++) {
+			ITEM it = found[i];
+			if (randomMode) {
+				// Use currentGpuKeys: matches the kernel whose results we just read
+				checkAddr(*(address_t*)(it.hash), it.hash, currentGpuKeys[it.thId], it.incr, it.endo, it.mode);
+			}
+			else {
+				checkAddr(*(address_t*)(it.hash), it.hash, privateKeys[it.thId], it.incr, it.endo, it.mode);
+			}
+		}
+
+		if (!ok || endOfSearch) break;
+
+		if (randomMode) {
+			// Swap buffers: what was "next" is now "current" for the next found processing
+			Int* tmp = currentGpuKeys;
+			currentGpuKeys = nextGpuKeys;
+			nextGpuKeys = tmp;
+			counters[thId] += (uint64_t)STEP_SIZE * (uint64_t)numThreadsGPU;
+		}
+		else {
+			// SEQUENTIAL MODE: advance linearly
 			for (int i = 0; i < numThreadsGPU; i++) {
 				privateKeys[i].Add((uint64_t)STEP_SIZE);
 			}
 
 			if (privateKeys[0].IsGreaterOrEqual(&firstGPUThreadLastPrivateKey))
-			{				
-				fprintf(stdout, "[EXIT] Range search completed \n");	
+			{
+				fprintf(stdout, "[EXIT] Range search completed \n");
 				fflush(stdout);
-				//endOfSearch = true;
-
-				counters[thId] += (uint64_t)(STEP_SIZE)*numThreadsGPU; // Point					
-
+				counters[thId] += (uint64_t)STEP_SIZE * (uint64_t)numThreadsGPU;
 				break;
 			}
 			else
-			{				
-				counters[thId] += (uint64_t)(STEP_SIZE)*numThreadsGPU; // Point					
+			{
+				counters[thId] += (uint64_t)STEP_SIZE * (uint64_t)numThreadsGPU;
 			}
 		}
 	}
+
+	// Post-loop: process any remaining found items (e.g. from a Launch that
+	// returned results but endOfSearch was set before we could process all)
+	for (int i = 0; i < (int)found.size(); i++) {
+		ITEM it = found[i];
+		if (randomMode) {
+			checkAddr(*(address_t*)(it.hash), it.hash, currentGpuKeys[it.thId], it.incr, it.endo, it.mode);
+		}
+		else {
+			checkAddr(*(address_t*)(it.hash), it.hash, privateKeys[it.thId], it.incr, it.endo, it.mode);
+		}
+	}
+
+	delete[] currentGpuKeys;
+	delete[] nextGpuKeys;
 
 	delete[] privateKeys;
 	delete[] publicKeys;
@@ -1125,11 +1246,18 @@ void VanitySearch::Search(std::vector<int> gpuId, std::vector<int> gridSize) {
 		}
 		avgKeyRate /= (double)(nbSample);		
 
-		if (isAlive(params)) {			
-			fprintf(stdout, "%.2f MK/s (2^%.2f) %s[%d]\r",
+		if (isAlive(params)) {
+			std::string keyDisp;
+			if (randomMode) {
+				std::string kh = currentDisplayKey.GetBase16();
+				// Pad to 64 hex chars (256-bit private key), preserving leading zeros
+				if (kh.length() < 64) kh = std::string(64 - kh.length(), '0') + kh;
+				keyDisp = "Key:0x" + kh;
+			}
+			fprintf(stdout, "%.2f MK/s (2^%.2f) %s[%d] %s\r",
 				avgKeyRate / 1000000.0, log2((double)count),
 				GetExpectedTimeBitCrack(avgKeyRate, (double)count, bc).c_str(),
-				nbFoundKey);	
+				nbFoundKey, randomMode ? keyDisp.c_str() : "");
 			fflush(stdout);
 		}
 

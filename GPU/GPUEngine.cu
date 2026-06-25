@@ -122,9 +122,7 @@ __global__ void comp_keys_comp(address_t* sAddress, uint32_t* lookup32, uint64_t
 		_ModMult(py, _s);             // py = - s*(ret.x-p2.x)
 		ModSub256(py, Gy[i]);         // py = - p2.y - s*(ret.x-p2.x);  
 
-		//CheckHashComp(sAddress, px, (uint8_t)(py[0] & 1), j * GRP_SIZE + (GRP_SIZE / 2 + (i + 1)), lookup32, maxFound, out);
 		_GetHash160Comp(px, (uint8_t)(py[0] & 1), (uint8_t*)h);
-		//CheckPoint(h, j * GRP_SIZE + (GRP_SIZE / 2 + (i + 1)), 0, true, sAddress, lookup32, maxFound, out, P2PKH);
 		CheckPointCompLookupOnly(h, GRP_SIZE / 2 + (i + 1), sAddress, lookup32, out);
 
 		// P = StartPoint - i*G, if (x,y) = i*G then (x,-y) = -i*G
@@ -141,9 +139,7 @@ __global__ void comp_keys_comp(address_t* sAddress, uint32_t* lookup32, uint64_t
 		_ModMult(py, _s);             // py = s*(ret.x-p2.x)
 		ModSub256(py, Gy[i], py);     // py = - p2.y - s*(ret.x-p2.x);
 
-		//CheckHashComp(sAddress, px, (uint8_t)(py[0] & 1), j * GRP_SIZE + (GRP_SIZE / 2 - (i + 1)), lookup32, maxFound, out);
 		_GetHash160Comp(px, (uint8_t)(py[0] & 1), (uint8_t*)h);
-		//CheckPoint(h, j * GRP_SIZE + (GRP_SIZE / 2 - (i + 1)), 0, true, sAddress, lookup32, maxFound, out, P2PKH);
 		CheckPointCompLookupOnly(h, GRP_SIZE / 2 - (i + 1), sAddress, lookup32, out);
 	}
 
@@ -205,11 +201,8 @@ __global__ void comp_keys_p2sh_pattern(uint32_t mode, address_t* pattern, uint64
 
 	int xPtr = (blockIdx.x * blockDim.x) * 8;
 	int yPtr = xPtr + 4 * blockDim.x;
-	ComputeKeysP2SH(mode, keys + xPtr, keys + yPtr, NULL, (uint32_t*)pattern, maxFound, found);
+	ComputeKeysP2SH(mode, keys + xPtr, keys + yPtr, NULL, (uint32_t*)pattern, maxFound, found);*/
 
-}*/
-
-//#define FULLCHECK
 #ifdef FULLCHECK
 
 // ---------------------------------------------------------------------------------------
@@ -442,16 +435,17 @@ void GPUEngine::PrintCudaInfo() {
 
 		cudaDeviceProp deviceProp;
 		cudaGetDeviceProperties(&deviceProp, i);
-		fprintf(stdout, "GPU #%d %s (%dx%d cores) (Cap %d.%d) (%.1f MB) (%s)\n",
+		int ret = 0;
+		fprintf(stdout, "GPU #%d %s (%dx%d cores) (Cap %d.%d) (%.1f MB)\n",
 			i, deviceProp.name, deviceProp.multiProcessorCount,
 			_ConvertSMVer2Cores(deviceProp.major, deviceProp.minor),
-			deviceProp.major, deviceProp.minor, (double)deviceProp.totalGlobalMem / 1048576.0,
-			sComputeMode[deviceProp.computeMode]);
+			deviceProp.major, deviceProp.minor, (double)deviceProp.totalGlobalMem / 1048576.0);
 	}
 }
 
 GPUEngine::~GPUEngine() {
 
+	if (inputKeyPinned) cudaFreeHost(inputKeyPinned);
 	cudaFree(inputKey);
 	cudaFree(inputAddress);
 	if (inputAddressLookUp) cudaFree(inputAddressLookUp);
@@ -597,9 +591,8 @@ bool GPUEngine::SetKeys(Point* p) {
 	// Fill device memory
 	cudaMemcpy(inputKey, inputKeyPinned, numThreadsGPU * 32 * 2, cudaMemcpyHostToDevice);
 
-	// We do not need the input pinned memory anymore
-	cudaFreeHost(inputKeyPinned);
-	inputKeyPinned = NULL;
+	// Keep inputKeyPinned alive for reuse in UpdateKeys (avoids costly alloc/free per iteration)
+	// Freed in destructor
 
 	cudaError_t err = cudaGetLastError();
 	if (err != cudaSuccess) {
@@ -607,6 +600,34 @@ bool GPUEngine::SetKeys(Point* p) {
 	}
 
 	return callKernel();
+}
+bool GPUEngine::UpdateKeys(Point* p) {
+
+	// Async copy to inputKey2 via uploadStream (overlaps with running kernel on default stream)
+
+	for (int i = 0; i < numThreadsGPU; i += NUM_THREADS_PER_BLOCK) {
+		for (int j = 0; j < NUM_THREADS_PER_BLOCK; j++) {
+			inputKeyPinned[8 * i + j + 0 * NUM_THREADS_PER_BLOCK] = p[i + j].x.bits64[0];
+			inputKeyPinned[8 * i + j + 1 * NUM_THREADS_PER_BLOCK] = p[i + j].x.bits64[1];
+			inputKeyPinned[8 * i + j + 2 * NUM_THREADS_PER_BLOCK] = p[i + j].x.bits64[2];
+			inputKeyPinned[8 * i + j + 3 * NUM_THREADS_PER_BLOCK] = p[i + j].x.bits64[3];
+
+			inputKeyPinned[8 * i + j + 4 * NUM_THREADS_PER_BLOCK] = p[i + j].y.bits64[0];
+			inputKeyPinned[8 * i + j + 5 * NUM_THREADS_PER_BLOCK] = p[i + j].y.bits64[1];
+			inputKeyPinned[8 * i + j + 6 * NUM_THREADS_PER_BLOCK] = p[i + j].y.bits64[2];
+			inputKeyPinned[8 * i + j + 7 * NUM_THREADS_PER_BLOCK] = p[i + j].y.bits64[3];
+		}
+	}
+
+	cudaMemcpy(inputKey, inputKeyPinned, numThreadsGPU * 32 * 2, cudaMemcpyHostToDevice);
+
+	cudaError_t err = cudaGetLastError();
+	if (err != cudaSuccess) {
+		fprintf(stderr, "GPUEngine: UpdateKeys: %s\n", cudaGetErrorString(err));
+		return false;
+	}
+
+	return true;
 }
 
 bool GPUEngine::Launch(std::vector<ITEM>& addressFound, bool spinWait) {

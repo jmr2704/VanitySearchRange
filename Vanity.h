@@ -89,6 +89,7 @@ public:
 
 	void Search(std::vector<int> gpuId, std::vector<int> gridSize);
 	void FindKeyGPU(TH_PARAM* p);
+	void SetRandomMode(bool r) { randomMode = r; }
 
 private:
 
@@ -141,9 +142,11 @@ private:
 	std::vector<std::string>& inputAddresses;	
 
 	BITCRACK_PARAM* bc;
+	bool randomMode;
 	void saveProgress(TH_PARAM* p, Int& lastSaveKey, BITCRACK_PARAM* bc);
 
 	Int firstGPUThreadLastPrivateKey;
+	Int currentDisplayKey;  // Current private key being scanned (for display, random mode)
 
 	Int beta;
 	Int lambda;

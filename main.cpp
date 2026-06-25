@@ -48,6 +48,7 @@ void printUsage() {
 	fprintf(stdout, "            START:END \n");
 	fprintf(stdout, "            START:+COUNT \n");
 	fprintf(stdout, "            :+COUNT \n");
+	fprintf(stdout, " --random: Random scanning mode (jump randomly within keyspace)\n");
 	fprintf(stdout, "            :END \n");
 	fprintf(stdout, "            Where START, END, COUNT are in hex format\n");
 	exit(-1);
@@ -459,6 +460,7 @@ int main(int argc, char* argv[]) {
 
 	int a = 1;
 	bool stop = false;
+	bool randomMode = false;
 	int searchMode = SEARCH_COMPRESSED;
 	vector<int> gpuId = { 0 };
 	vector<int> gridSize;
@@ -535,6 +537,10 @@ int main(int argc, char* argv[]) {
 			parseFile(string(argv[a]), address);
 			a++;
 		}
+		else if (strcmp(argv[a], "--random") == 0) {
+			randomMode = true;
+			a++;
+		}
 		else if (strcmp(argv[a], "--keyspace") == 0) {
 			a++;
 			getKeySpace(string(argv[a]), bc, maxKey);
@@ -589,6 +595,10 @@ int main(int argc, char* argv[]) {
 		fflush(stdout);
 
 		VanitySearch* v = new VanitySearch(secp, address, searchMode, stop, outputFile, maxFound, bc);
+		if (randomMode) {
+			v->SetRandomMode(true);
+			fprintf(stdout, "[RANDOM MODE]\n");
+		}
 		v->Search(gpuId, gridSize);
 	}
 

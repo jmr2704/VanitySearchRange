@@ -1008,6 +1008,7 @@ void Int::Rand(Int *randMax) {
   Int r;
   r.Rand(b);
   Int q(&r);
+  CLEAR();
   Int rem;
   q.Div(randMax,&rem);
   Set(&rem);
